@@ -61,13 +61,13 @@ const install = (): boolean => {
   return NAMES.every((name) => typeof sp[name] === "function" && !!sp[name].__nlgOrig);
 };
 
-// Steam creates window.SP_JSX after the plugin loads, so wrapping once at mount can miss it. Re-run
-// install until the wrap lands on the live runtime, then stop (~30s cap).
-let retries = 0;
-const installWhenReady = () => {
-  if (install() || retries > 120) return;
-  retries++;
-  setTimeout(installWhenReady, 250);
+// Steam creates window.SP_JSX after the plugin loads AND swaps it again during the session (when
+// another library plugin re-renders), so a one-time wrap falls off. Re-assert on a light loop that
+// never stops; install() is a cheap no-op once we are already wrapped.
+// ponytail: permanent 1.5s self-heal, the only thing that survives SP_JSX being swapped mid-session.
+const startKeepalive = () => {
+  install();
+  setTimeout(startKeepalive, 1500);
 };
 
 const Content = () => {
@@ -91,7 +91,7 @@ const Content = () => {
 export default definePlugin(() => {
   state.settings = loadSettings();
   state.active = true;
-  installWhenReady();
+  startKeepalive();
   return {
     name: "No Library Groups",
     titleView: <div className={staticClasses.Title}>No Library Groups</div>,
