@@ -17,7 +17,7 @@ const STORAGE_KEY = "no-library-groups";
 type Settings = Record<number, boolean>;
 type Section = { subSectionName: string; children: unknown[] };
 
-const load = (): Settings => {
+const loadSettings = (): Settings => {
   try {
     return JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "{}");
   } catch {
@@ -25,30 +25,57 @@ const load = (): Settings => {
   }
 };
 
-let settings = load();
-const isEnabled = (sort: number) => settings[sort] ?? true;
+// One state object shared across plugin reloads. A wrapper left installed by an earlier load keeps
+// reading the live flag and settings through this, so it never goes stale.
+type State = { active: boolean; settings: Settings };
+const state: State = ((window as any).__noLibraryGroups ??= { active: false, settings: loadSettings() });
 
-const runtime = (window as any).SP_JSX;
-const originalJsx = runtime.jsx;
+const isEnabled = (sort: number) => state.settings[sort] ?? true;
 
-// Merge the library grid's sections into one
-const jsx = (type: unknown, props: any, key?: unknown) => {
+// Collapse the library grid's sort sections into one continuous section
+const merge = (props: any) => {
   const sections: Section[] | undefined = props?.childSections;
-  if (Array.isArray(sections) && sections.length > 1 && isEnabled(props.eSortBy)) {
-    props = {
-      ...props,
-      childSections: [{ ...sections[0], subSectionName: "", children: sections.flatMap((s) => s.children) }],
-    };
+  if (!state.active || !Array.isArray(sections) || sections.length < 2 || !isEnabled(props.eSortBy)) return props;
+  return {
+    ...props,
+    childSections: [{ ...sections[0], subSectionName: "", children: sections.flatMap((s) => s.children) }],
+  };
+};
+
+const NAMES = ["jsx", "jsxs"] as const;
+
+// Wrap whatever SP_JSX currently is. Wrappers carry __nlgOrig so we never double-wrap and can tell
+// our own hook from the original. Returns true once both runtime fns are ours.
+const install = (): boolean => {
+  const sp = (window as any).SP_JSX;
+  if (!sp) return false;
+  for (const name of NAMES) {
+    const cur = sp[name];
+    if (typeof cur === "function" && !cur.__nlgOrig) {
+      const orig = cur;
+      const wrapped = (type: unknown, props: any, key?: unknown) => orig(type, merge(props), key);
+      (wrapped as any).__nlgOrig = orig;
+      sp[name] = wrapped;
+    }
   }
-  return originalJsx(type, props, key);
+  return NAMES.every((name) => typeof sp[name] === "function" && !!sp[name].__nlgOrig);
+};
+
+// Steam creates window.SP_JSX after the plugin loads, so wrapping once at mount can miss it. Re-run
+// install until the wrap lands on the live runtime, then stop (~30s cap).
+let retries = 0;
+const installWhenReady = () => {
+  if (install() || retries > 120) return;
+  retries++;
+  setTimeout(installWhenReady, 250);
 };
 
 const Content = () => {
-  const [current, setCurrent] = useState(settings);
+  const [current, setCurrent] = useState(state.settings);
   const toggle = (sort: number, enabled: boolean) => {
-    settings = { ...settings, [sort]: enabled };
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
-    setCurrent(settings);
+    state.settings = { ...state.settings, [sort]: enabled };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state.settings));
+    setCurrent(state.settings);
   };
   return (
     <PanelSection title="Remove groups when sorting by">
@@ -62,14 +89,18 @@ const Content = () => {
 };
 
 export default definePlugin(() => {
-  runtime.jsx = jsx;
+  state.settings = loadSettings();
+  state.active = true;
+  installWhenReady();
   return {
     name: "No Library Groups",
     titleView: <div className={staticClasses.Title}>No Library Groups</div>,
     content: <Content />,
     icon: <FaThLarge />,
     onDismount() {
-      runtime.jsx = originalJsx;
+      // Go inert instead of unhooking: another plugin (or a newer copy of us) may have wrapped on top
+      // and still calls through, so flipping the flag is safer than restoring the original.
+      state.active = false;
     },
   };
 });
